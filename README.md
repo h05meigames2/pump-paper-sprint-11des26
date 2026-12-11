@@ -17,23 +17,26 @@ Most fresh pump.fun curves die, and round-trip fees (~1.25% per side plus two
 transaction fees) punish churn. So this bot trades rarely, small, and only when
 several independent signs agree that real money is still flowing in:
 
-- **Confirmed momentum entry** — over a rolling ~120-slot tape of a curve's own
-  trades: seasoned curve (age ≥ 150 slots), 2.5–60 SOL real reserve, net inflow
-  ≥ 0.6 SOL, buy SOL ≥ 1.8× sell SOL, ≥ 6 distinct buyers with no single buyer
-  above 45% of buy volume, price up 4–45% over the window and still within 8%
+- **Confirmed momentum entry** — over a rolling 90-slot tape of a curve's own
+  trades: seasoned curve (age ≥ 250 slots), 4–45 SOL real reserve, net inflow
+  ≥ 3 SOL, buy SOL ≥ 2.2× sell SOL, ≥ 15 distinct buyers with no single buyer
+  above 45% of buy volume, price up 6–35% over the window and still within 8%
   of the window high, not parabolic in the last 30 slots, and inflow not fading
-  in the newer half of the window.
+  in the newer half of the window. On the kit's dev window looser momentum
+  entries lost steadily to fees, so main entries are deliberately rare.
 - **Small, capped sizing** — at most one new main position per batch, at most 3
-  main positions open, one entry per mint per run, stake 0.02–0.04 SOL scaled
+  main positions open, one entry per mint per run, a 900-slot cooldown between
+  main entries, at most 10 main entries per window, stake 0.02–0.035 SOL scaled
   by signal strength and always inside the 1%-of-real-reserve order cap.
-- **Hard risk exits** — stop-loss at −9% of cost, a momentum-fade exit when
-  recent net flow turns clearly negative while under water, sell half at +18%
-  take-profit, then a 7% trailing stop from the peak once the peak reached
-  +12%, plus time exits (900 slots if not meaningfully up, 2400 absolute).
+- **Hard risk exits** — stop-loss at −7% of cost, a momentum-fade exit when
+  recent net flow turns clearly negative while under water, sell half at +15%
+  take-profit, then a 6% trailing stop from the peak once the peak reached
+  +10%, plus time exits (600 slots if not meaningfully up, 2400 absolute).
 - **Guardrail pacing** — main trades count toward the 20-coin round-trip
   minimum; if distinct coins lag a pace line across the window, tiny
-  0.012–0.02 SOL probes on the calmest liquid curve keep the entry qualified
-  at minimal fee cost, managed with tighter exits.
+  0.011–0.013 SOL probes on the calmest liquid curve keep the entry qualified
+  at minimal fee cost, managed with tighter exits. A rejected/failed buy frees
+  its mint for a later retry instead of counting as traded.
 
 The bot is deterministic (no clock, no randomness), so the harness's two
 executions produce identical action logs.

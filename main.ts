@@ -5,63 +5,69 @@
 // two tx fees) punish churn, so this bot trades rarely, small, and only when several independent
 // signs agree that real money is still flowing in -- then it protects the position hard.
 //
-// Entry (all must hold over a rolling ~120-slot tape of the curve's own trades):
-//   * curve is seasoned (age >= 150 slots) with 2.5..60 SOL of real reserve: liquid enough that
+// Entry (all must hold over a rolling 90-slot tape of the curve's own trades; tuned on the
+// kit's dev window, where looser momentum entries lost steadily to fees -- so main entries are
+// deliberately rare):
+//   * curve is seasoned (age >= 250 slots) with 4..45 SOL of real reserve: liquid enough that
 //     the 1%-of-reserve order cap still allows a meaningful ticket, not so late that the curve
 //     is about to complete;
-//   * net inflow >= 0.6 SOL, buy SOL >= 1.8x sell SOL, >= 6 distinct buyers, no single buyer
+//   * net inflow >= 3 SOL, buy SOL >= 2.2x sell SOL, >= 15 distinct buyers, no single buyer
 //     above 45% of buy volume (one-wallet pumps get dumped);
-//   * price up 4%..45% over the window and still within 8% of the window high (confirmation,
+//   * price up 6%..35% over the window and still within 8% of the window high (confirmation,
 //     not a spike that already rolled over), but not parabolic in the last 30 slots (< +25%);
 //   * inflow is not fading: the newer half of the window still nets positive.
 // At most one new main position per batch, at most 3 main positions open, one entry per mint
-// per run, stake 0.02..0.04 SOL scaled by signal strength and always inside the order cap.
+// per run, a 900-slot cooldown between main entries, at most 10 main entries per window, and
+// stake 0.02..0.035 SOL scaled by signal strength and always inside the order cap.
 //
 // Exits (checked every batch against the curve's mark price, fees included in cost):
-//   * hard stop at -9% of cost; momentum-fade exit when recent net flow turns clearly negative
+//   * hard stop at -7% of cost; momentum-fade exit when recent net flow turns clearly negative
 //     while the position is under water;
-//   * take-profit: sell half at +18%, then a 7% trailing stop from the peak value once the peak
-//     has reached +12% (arms the runner without giving it all back);
-//   * time exits: 900 slots if not meaningfully up, 2400 slots absolute.
+//   * take-profit: sell half at +15%, then a 6% trailing stop from the peak value once the peak
+//     has reached +10% (arms the runner without giving it all back);
+//   * time exits: 600 slots if not meaningfully up, 2400 slots absolute.
 //
 // Guardrail pacing: the competition only ranks entries with a >= 0.01 SOL round trip on at
 // least 20 coins. Main trades count toward that; if distinct coins lag a pace line across the
-// six-hour window, the bot opens a small (0.012..0.02 SOL) probe on the calmest liquid curve it
-// can find and manages it with tighter exits. Probes are a cost of qualifying, kept tiny.
+// six-hour window, the bot opens a small (0.011..0.013 SOL) probe on the calmest liquid curve
+// it can find and manages it with tighter exits. Probes are a cost of qualifying, kept tiny,
+// and a rejected/failed buy frees its mint for a later retry instead of counting as traded.
 //
 // Deterministic: no clock, no randomness; iteration only over insertion-ordered maps.
 
 import { LAMPORTS_PER_SOL, runBot, type OrderInput } from './vendor/makefun-bot.ts';
 
 const SOL = Number(LAMPORTS_PER_SOL);
-const WINDOW = 120; // slots of tape kept per curve (~48s)
-const MIN_AGE = 150;
-const MIN_REAL_SOL = 2.5;
-const MAX_REAL_SOL = 60;
-const MIN_NET_SOL = 0.6;
-const MIN_BUYERS = 6;
+const WINDOW = 90; // slots of tape kept per curve (~48s)
+const MIN_AGE = 250;
+const MIN_REAL_SOL = 4;
+const MAX_REAL_SOL = 45;
+const MIN_NET_SOL = 3;
+const MIN_BUYERS = 15;
 const MAX_BUYER_SHARE = 0.45;
-const MIN_PRICE_UP = 0.04;
-const MAX_PRICE_UP = 0.45;
+const MIN_PRICE_UP = 0.06;
+const MAX_PRICE_UP = 0.35;
 const MAX_RECENT_UP = 0.25; // last 30 slots: parabolic guard
 const NEAR_HIGH = 0.92;
 const MAX_MAIN_OPEN = 3;
 const STAKE_MIN = 0.02;
-const STAKE_MAX = 0.04;
-const STOP_LOSS = -0.09;
-const TP1_AT = 0.18;
+const STAKE_MAX = 0.035;
+const STOP_LOSS = -0.07;
+const TP1_AT = 0.15;
 const TP1_FRACTION = 0.5;
-const TRAIL_ARM = 0.12;
-const TRAIL_GIVEBACK = 0.07;
-const TIME_EXIT = 900;
+const TRAIL_ARM = 0.10;
+const TRAIL_GIVEBACK = 0.06;
+const TIME_EXIT = 600;
 const MAX_HOLD = 2400;
-const FADE_NET_SOL = -0.5;
-const PROBE_MIN = 0.012;
-const PROBE_MAX = 0.02;
-const TARGET_COINS = 26;
-const PACE_SLOTS = 42000; // ~4.7h of the 6h window to reach the coin target
+const FADE_NET_SOL = -0.35;
+const PROBE_MIN = 0.011;
+const PROBE_MAX = 0.013;
+const TARGET_COINS = 23;
+const PACE_SLOTS = 30000; // reach the coin target well inside the 6h window
 const BUY_SLIP_BPS = 600;
 const SELL_SLIP_BPS = 10000;
+const ENTRY_COOLDOWN = 900; // slots between main entries: churn is the fee killer
+const MAX_MAIN_ENTRIES = 10; // hard cap on main trades over the whole window
 
 interface TapeEvent {
   slot: number;
@@ -92,6 +98,7 @@ const tradedMints = new Set<string>(); // mints we have ever bought (guardrail d
 const enteredMints = new Set<string>(); // main entries taken (one per mint)
 let firstSlot: number | null = null;
 let buyPending = new Set<string>();
+let lastMainEntrySlot = -Infinity;
 
 function priceOf(vq: bigint, vt: bigint): number {
   if (vt === 0n) return 0;
@@ -135,6 +142,15 @@ await runBot({
       // prune old tape
       while (tape.events.length > 0 && tape.events[0].slot < slot - WINDOW) tape.events.shift();
       if (tape.events.length > 400) tape.events.splice(0, tape.events.length - 400);
+    }
+
+    // --- a rejected/failed buy never happened: free the mint for a later retry -------
+    for (const f of batch.fills) {
+      if (f.side === 'buy' && f.status !== 'filled') {
+        tradedMints.delete(f.mint);
+        enteredMints.delete(f.mint);
+        if (!state.positions.has(f.mint)) meta.delete(f.mint);
+      }
     }
 
     // --- reconcile position metadata with reality ------------------------------------
@@ -203,7 +219,13 @@ await runBot({
       + [...buyPending].filter((mint) => !meta.has(mint)).length;
     const committed = state.committedPositionCount();
 
-    if (mainOpen < MAX_MAIN_OPEN && committed < caps.max_open_positions && orders.length < caps.max_orders_per_batch) {
+    if (
+      mainOpen < MAX_MAIN_OPEN &&
+      committed < caps.max_open_positions &&
+      orders.length < caps.max_orders_per_batch &&
+      slot - lastMainEntrySlot >= ENTRY_COOLDOWN &&
+      enteredMints.size < MAX_MAIN_ENTRIES
+    ) {
       const signals: Signal[] = [];
       for (const [mint, tape] of tapes) {
         if (enteredMints.has(mint) || state.positions.has(mint) || buyPending.has(mint)) continue;
@@ -231,7 +253,7 @@ await runBot({
         }
         const netSol = buySol - sellSol;
         if (netSol < MIN_NET_SOL) continue;
-        if (sellSol > 0 && buySol < 1.8 * sellSol) continue;
+        if (sellSol > 0 && buySol < 2.2 * sellSol) continue;
         if (buyers.size < MIN_BUYERS) continue;
         const topBuyer = Math.max(...buyers.values());
         if (buySol > 0 && topBuyer / buySol > MAX_BUYER_SHARE) continue;
@@ -258,6 +280,7 @@ await runBot({
           orders.push({ side: 'buy', mint: best.mint, quote_lamports: amount, max_slippage_bps: BUY_SLIP_BPS });
           enteredMints.add(best.mint);
           tradedMints.add(best.mint);
+          lastMainEntrySlot = slot;
           meta.set(best.mint, { kind: 'main', entrySlot: slot, peakValue: 0, tp1Done: false, sellPending: false });
           free -= amount + tx;
         }
@@ -270,7 +293,7 @@ await runBot({
     const probeOpen = [...meta.values()].filter((m) => m.kind === 'probe').length;
     if (
       tradedMints.size < paceTarget &&
-      probeOpen === 0 &&
+      probeOpen < 2 &&
       state.committedPositionCount() + orders.filter((o) => o.side === 'buy').length < caps.max_open_positions &&
       orders.length < caps.max_orders_per_batch
     ) {
@@ -292,6 +315,7 @@ await runBot({
         if (startPrice <= 0 || tape.lastPrice <= 0) continue;
         const drift = tape.lastPrice / startPrice - 1;
         if (drift < -0.05 || drift > 0.2) continue;
+        // favour net inflow into a mild dip: buying strength after a shakeout, not chasing
         const calm = (buySol - sellSol) + Math.min(realSol, 20) * 0.02 - Math.abs(drift);
         if (calm > bestCalm) { bestCalm = calm; bestMint = mint; }
       }
